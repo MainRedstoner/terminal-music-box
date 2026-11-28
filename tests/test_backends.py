@@ -156,5 +156,50 @@ class WinBackendSelection(unittest.TestCase):
         self.assertIn("winmm unavailable", warn.call_args[0][0])
 
 
+class DelaySim(unittest.TestCase):
+    """The latency simulator holds a constant backlog: audio reaches the real
+    backend complete, in order, but `ms` behind production."""
+
+    def _recorder(self):
+        rec = backends.Backend()
+        rec.blocking = False
+        rec.name = "recorder"
+        rec.chunks = []
+        rec.open = lambda sr, ch: None
+        rec.write = rec.chunks.append
+        return rec
+
+    def test_output_is_complete_and_delayed(self):
+        rec = self._recorder()
+        b = backends.DelayedBackend(rec, 100)
+        b.open(1000, 1)                       # 100 ms = 200 bytes = 4 chunks
+        chunks = [bytes([i]) * 50 for i in range(1, 11)]  # 25 ms each
+        for c in chunks:
+            b.write(c)
+        # The backlog holds exactly the delay budget; older chunks are out.
+        self.assertEqual(sum(len(c) for c in rec.chunks), 300)
+        self.assertEqual(rec.chunks, chunks[:6])
+        b.close()                             # flush: nothing may be lost
+        self.assertEqual(rec.chunks, chunks)
+
+    def test_zero_delay_passes_through(self):
+        rec = self._recorder()
+        b = backends.DelayedBackend(rec, 0)
+        b.open(1000, 1)
+        b.write(b"\x01\x02" * 10)
+        b.write(b"\x03\x04" * 10)
+        b.close()
+        self.assertEqual(len(rec.chunks), 2)
+
+    def test_open_backend_wraps_when_simulating(self):
+        with mock.patch("tmb.audio.backends._pick_backend",
+                        return_value=self._recorder()) as pick:
+            self.assertNotIsInstance(backends.open_backend(simulate_ms=0),
+                                     backends.DelayedBackend)
+            wrapped = backends.open_backend(simulate_ms=600)
+        self.assertIsInstance(wrapped, backends.DelayedBackend)
+        self.assertEqual(wrapped.inner, pick.return_value)
+
+
 if __name__ == "__main__":
     unittest.main()

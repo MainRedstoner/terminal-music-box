@@ -359,62 +359,61 @@ class RhythmMenuScreen(Screen):
             center_text(scr, h - 2, th.t("rhythm.menu_hint"), C.dim)
 
 
+LANE_FG = (C.cyan, C.green, C.yellow)  # matches the game's PALETTE order
+
+
 class RhythmCalibScreen(Screen):
-    # A tap's offset is only observable modulo the beat gap: judged to the
-    # NEAREST beat, anything later than half a gap folds onto the next one
-    # and flips sign (a true +500 ms reads as -100 ms at 100 BPM — on
-    # high-latency machines every press was "judged as the next beat"). No
-    # single gap works: a fast one cannot see past ±300 ms, a slow one is
-    # hard to tap along. So the pulse stays quick and runs TWO passes with
-    # different gaps (0.6 s, then 0.75 s): folded samples pin the true offset
-    # modulo 0.6 AND modulo 0.75, and within ±1.45 s exactly one value
-    # satisfies both — joint solutions repeat only every lcm 3.0 s. Each
-    # sample votes for its congruence class, so tap jitter and the rare fold
-    # across the pass transition cost a few votes, never the answer.
-    PASS_GAPS = (0.6, 0.75)
-    TAPS_PER_PASS = 6
-    TARGET = 12    # TAPS_PER_PASS * len(PASS_GAPS)
-    SEARCH = 1.45  # < lcm(PASS_GAPS) / 2: the two-moduli answer is unique
+    # A hit's offset is only observable modulo the note spacing: judged to
+    # the NEAREST note, anything later than half a spacing folds onto the
+    # next one and flips sign (a true +500 ms reads as -100 ms on the 0.6 s
+    # lane — on high-latency machines every press was "judged as the next
+    # note"). No single spacing works: a fast one cannot see past ±300 ms, a
+    # slow one is hard to follow. So this plays like a mini rhythm game:
+    # THREE lanes whose notes land at different intervals. Folded samples
+    # pin the true offset modulo each lane's interval, and within ±2 s
+    # exactly one value satisfies all three — joint solutions repeat only
+    # every lcm(0.6, 0.75, 1.05) = 21 s. Each hit votes for its congruence
+    # class, so tap jitter and a neglected lane cost a few votes, never the
+    # answer.
+    GAPS = (0.6, 0.75, 1.05)
+    PITCH = (88, 84, 80)  # one voice per lane: the polyrhythm is audible
+    TARGET = 12
+    SEARCH = 2.0    # < lcm(GAPS) / 2: the three-moduli answer is unique
+    APPROACH = 1.2  # seconds a falling note stays visible
+    FLASH = 0.15    # seconds a lane stays lit after a hit
 
     def enter(self, **kw) -> None:
         self.clock = 0.0
-        self._beat = 0
         self.offsets = []
-        self._samples: list = []  # (folded offset, congruence gap) per tap
+        self._samples: list = []  # (folded offset, lane gap) per hit
         self.est = None
         self.last_off = None
         self.done = False
         self.status = ""
         self.status_fg = C.green
-        self._pass2_shown = False
         self._held: set = set()
         self._last_tap: dict = {}
+        self._next = [1, 1, 1]    # next note index per lane (note k at k*gap)
+        self._flash = [0.0, 0.0, 0.0]
+        keys = list(self.config.rhythm_keys)
+        if len(keys) < 3:
+            keys += [k for k in ("a", "s", "d", "j", "k", "l") if k not in keys]
+        self.lane_keys = keys[:3]
+        self.key_lane = {k: i for i, k in enumerate(self.lane_keys)}
 
     def exit(self) -> None:
         self.audio.stop_all()
-
-    def beat_time(self, k: int) -> float:
-        """Scheduled time of beat k: TAPS_PER_PASS beats on the fast gap,
-        then the slow one takes over. Beat TAPS_PER_PASS itself still sits
-        on the fast grid, so folds onto it speak modulo the fast gap."""
-        fast, slow = self.PASS_GAPS
-        n = self.TAPS_PER_PASS
-        if k <= n:
-            return fast * k
-        return fast * n + slow * (k - n)
 
     def update(self, dt: float) -> None:
         if self.done:
             return
         self.clock += dt
-        while self.beat_time(self._beat) <= self.clock:
-            midi = 88 if self._beat % 4 == 0 else 84
-            self.audio.play_note("bit", midi, 0.08)
-            self._beat += 1
-        if not self._pass2_shown and self._beat >= self.TAPS_PER_PASS:
-            self._pass2_shown = True
-            self.status = self.theme.t("rhythm.calib_pass2")
-            self.status_fg = C.cyan
+        for i, gap in enumerate(self.GAPS):
+            while self._next[i] * gap <= self.clock:
+                # The click sounds at the note's arrival: this is the heard
+                # beat the user syncs to, delayed by the real output chain.
+                self.audio.play_note("bit", self.PITCH[i], 0.08)
+                self._next[i] += 1
 
     def handle_key(self, ev: KeyEvent) -> None:
         if not ev.pressed:
@@ -426,7 +425,8 @@ class RhythmCalibScreen(Screen):
         elif k == "r":
             self._reset()
         elif not self.done:
-            if ev.repeat:
+            lane = self.key_lane.get(k)
+            if lane is None or ev.repeat:
                 return
             if self.app.release_events():
                 if k in self._held:
@@ -440,28 +440,18 @@ class RhythmCalibScreen(Screen):
                 if self.clock - self._last_tap.get(k, -1e9) < REPEAT_TIMEOUT:
                     return
             self._last_tap[k] = self.clock
-            self._tap()
+            self._tap(lane)
 
-    def _nearest_beat(self, tau: float) -> int:
-        # update() has fired every beat <= clock, so tau falls between the
-        # last fired beat and the next one; a folded (very late) tap is
-        # closer to the next beat than to the last one.
-        b = max(1, self._beat)
-        return b - 1 if tau - self.beat_time(b - 1) < self.beat_time(b) - tau else b
-
-    def _tap(self) -> None:
-        tau = self.clock
-        k = self._nearest_beat(tau)
-        # A folded sample is congruent to the true offset modulo the gap it
-        # crossed — the gap BEFORE the beat it landed on. An unfolded sample
-        # is congruent modulo anything within tolerance, so the previous
-        # beat's pass stays right across the transition too, whose first
-        # slow beat still sits on the fast grid.
-        gap = self.PASS_GAPS[min(max(k - 1, 0) // self.TAPS_PER_PASS, 1)]
-        s = tau - self.beat_time(k)
+    def _tap(self, lane: int) -> None:
+        gap = self.GAPS[lane]
+        # Fold to the nearest note of THIS lane: a late hit lands on the
+        # next note but keeps its congruence modulo the lane's interval.
+        k = round(self.clock / gap)
+        s = self.clock - k * gap
         self._samples.append((s, gap))
         self.offsets.append(s)
         self.last_off = s
+        self._flash[lane] = self.clock
         self.est = self._resolve()
         if len(self._samples) >= self.TARGET:
             self.done = True
@@ -482,8 +472,9 @@ class RhythmCalibScreen(Screen):
 
     def _resolve(self) -> float:
         # Unfold every sample by whole gaps and keep the value that the most
-        # samples agree on; until the slow pass votes arrive every candidate
-        # ties and the display falls back to the naive nearest-beat reading.
+        # samples agree on; until another lane's samples arrive every
+        # candidate ties and the display falls back to the naive
+        # nearest-note reading.
         cands = []
         for s, gap in self._samples:
             for m in (-2, -1, 0, 1, 2):
@@ -510,8 +501,8 @@ class RhythmCalibScreen(Screen):
         self.last_off = None
         self.done = False
         self.clock = 0.0
-        self._beat = 0
-        self._pass2_shown = False
+        self._next = [1, 1, 1]
+        self._flash = [0.0, 0.0, 0.0]
         self._held = set()
         self._last_tap = {}
         self.status = self.theme.t("rhythm.calib_reset")
@@ -528,41 +519,54 @@ class RhythmCalibScreen(Screen):
         draw_box(scr, bx, top, bw, bh, th, fg=C.cyan,
                  title=th.t("rhythm.latency"), title_fg=C.yellow)
         by = top + bh - 4
-        b = self._beat
-        if not self.done and b >= 1:
-            t0 = self.beat_time(b - 1)
-            phase = (self.clock - t0) / (self.beat_time(b) - t0)
-        else:
-            phase = 0.0
-        on = not self.done and phase < 0.2
         est = round(self.est * 1000) if self.est is not None else self.config.latency_ms
-        y = top + 1
-
-        def row(s, fg, bold=False):
-            nonlocal y
-            if y < by and s:
-                center_text(scr, y, s, fg, None, bold)
-            y += 1
-
-        row(th.t("rhythm.latency_hint"), C.cyan)
-        row("" if self.done else th.t("rhythm.press_any"), C.dim)
-        y += 1
-        lamp = ("●" if on else "○") if th.is_unicode else ("*" if on else "o")
-        if self.last_off is not None:
-            lamp += "  %+d ms" % round(self.last_off * 1000)
-        row(lamp, C.yellow if on else C.gray, True)
+        if top + 1 < by:
+            center_text(scr, top + 1, th.t("rhythm.latency_hint"), C.cyan)
+        # Mini rhythm field: one falling column per lane, each landing notes
+        # at its own interval. A note for arrival time t sits (t - clock)
+        # rows of fall above the line, so it reaches the line exactly when
+        # the click sounds — the moment to hit the lane's key.
+        uni = th.is_unicode
+        lane_w, sep = 5, 4
+        lanes_w = len(self.GAPS) * lane_w + (len(self.GAPS) - 1) * sep
+        field_top = top + 2
+        line_y = by - 5
+        fall = line_y - field_top
+        lx0 = bx + max(0, (bw - lanes_w) // 2)
+        flash = [f and self.clock - f < self.FLASH for f in self._flash]
+        if fall >= 2 and lanes_w <= bw:
+            tap = "█" if uni else "#"
+            bar = "═" if uni else "="
+            for i, gap in enumerate(self.GAPS):
+                lx = lx0 + i * (lane_w + sep)
+                k = self._next[i]
+                while True:
+                    rise = (k * gap - self.clock) * fall / self.APPROACH
+                    if rise > fall:
+                        break
+                    if rise > 0:
+                        scr.text(lx + 1, line_y - int(rise),
+                                 tap * (lane_w - 2), LANE_FG[i], None, True)
+                    k += 1
+                lc = C.gold if flash[i] else C.judge
+                scr.fill(lx, line_y, lane_w, 1, bar, lc, None, flash[i])
+                scr.text(lx, line_y + 1, self.lane_keys[i].upper().center(lane_w),
+                         C.gold if flash[i] else C.cyan, None, flash[i])
+            y = line_y + 2
+        else:
+            y = top + 2
         if y < by:
-            barw = min(bw - 8, 30)
-            nfill = int(phase * barw)
-            x = bx + (bw - barw) // 2
-            fc, ec = ("█", "░") if th.is_unicode else ("#", "-")
-            scr.text(x, y, fc * nfill, C.cyan)
-            scr.text(x + nfill, y, ec * (barw - nfill), C.dim)
-        y += 2
-        row(th.t("rhythm.tap_count", n=len(self.offsets), total=self.TARGET), C.white)
-        row(th.t("rhythm.offset_ms", ms=est), C.gold)
+            center_text(scr, y, th.t("rhythm.tap_count",
+                        n=len(self.offsets), total=self.TARGET), C.white)
         y += 1
-        row(self.status, self.status_fg)
+        if y < by:
+            text = th.t("rhythm.offset_ms", ms=est)
+            if self.last_off is not None:
+                text += th.t("rhythm.last_off", ms=round(self.last_off * 1000))
+            center_text(scr, y, text, C.gold)
+        y += 1
+        if y < by:
+            center_text(scr, y, self.status, self.status_fg)
 
         rw = 14 if bw >= 34 else max(6, (bw - 6) // 2)
         kw = 12 if bw >= 34 else max(6, bw - 6 - rw)
