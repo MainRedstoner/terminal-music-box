@@ -382,6 +382,14 @@ class RhythmCalibScreen(Screen):
     SEARCH = 1.15   # < lcm(GAPS) / 2 = 1.2: the coarsest-lane answer is unique
     APPROACH = 1.6  # seconds a falling note stays visible (game default)
     FLASH = 0.15    # seconds a lane stays lit after a hit
+    # Arm the click this far before its beat. The engine holds the voice
+    # silent for `delay` samples, so the onset lands on the mixer sample that
+    # reaches the beat instead of on whichever frame crossed it -- the same
+    # way songs.SongPlayer places melody notes (50 ms lookahead). Without it
+    # the calibration reference carries a frame of polling plus the mixer's
+    # next chunk (~10-15 ms) that the game's notes do not, so the measured
+    # offset comes out that much too large and players are judged early.
+    LOOKAHEAD = 0.05
 
     def enter(self, **kw) -> None:
         self.clock = 0.0
@@ -394,9 +402,13 @@ class RhythmCalibScreen(Screen):
         self.status_fg = C.green
         self._held: set = set()
         self._last_tap: dict = {}
-        self._next = [1, 1, 1]    # next note index per lane (note k at k*gap)
+        self._next = [1, 1, 1]    # first note not yet passed, per lane (drawing)
+        self._sched = [1, 1, 1]   # first note not yet armed, per lane (audio)
         self._flash = [0.0, 0.0, 0.0]
         self._lane_hits = [0, 0, 0]
+        # The click is a short synth buffer but the first one costs 5-8 ms to
+        # render; doing that on the beat would arm the very first click late.
+        self.audio.warm("bit", self.PITCH)
         keys = list(self.config.rhythm_keys)
         if len(keys) < 3:
             keys += [k for k in ("a", "s", "d", "j", "k", "l") if k not in keys]
@@ -410,11 +422,20 @@ class RhythmCalibScreen(Screen):
         if self.done:
             return
         self.clock += dt
+        sr = getattr(self.audio, "sr", 0)
         for i, gap in enumerate(self.GAPS):
+            # Arm the click ahead of the beat on the mixer clock: this is the
+            # heard beat the user syncs to, and its onset must sit on the same
+            # sample the game's melody notes use. A late frame falls back to
+            # delay=0, i.e. the old play-immediately behaviour.
+            while self._sched[i] * gap <= self.clock + self.LOOKAHEAD:
+                beat = self._sched[i] * gap
+                delay = int(max(0.0, beat - self.clock) * sr) if sr else 0
+                self.audio.play_note("bit", self.PITCH[i], 0.08, delay=delay)
+                self._sched[i] += 1
+            # The drawing cursor still advances on the beat, so the falling
+            # note stays on the line until its click actually sounds.
             while self._next[i] * gap <= self.clock:
-                # The click sounds at the note's arrival: this is the heard
-                # beat the user syncs to, delayed by the real output chain.
-                self.audio.play_note("bit", self.PITCH[i], 0.08)
                 self._next[i] += 1
 
     def handle_key(self, ev: KeyEvent) -> None:
@@ -514,6 +535,9 @@ class RhythmCalibScreen(Screen):
                    for s, g in self._samples if g == gap)
 
     def _reset(self) -> None:
+        # Drop clicks already armed for the old run: the clock restarts, and a
+        # beat due within the lookahead must not sound on top of the new one.
+        self.audio.stop_all(0)
         self.config.latency_ms = 0
         self.config.save()
         self.offsets = []
@@ -523,6 +547,7 @@ class RhythmCalibScreen(Screen):
         self.done = False
         self.clock = 0.0
         self._next = [1, 1, 1]
+        self._sched = [1, 1, 1]
         self._flash = [0.0, 0.0, 0.0]
         self._lane_hits = [0, 0, 0]
         self._held = set()

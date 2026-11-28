@@ -525,6 +525,17 @@ class AudioEngine:
         threading.Thread(target=self._preload_work, args=(tid, todo, gen),
                          name="tmb-preload", daemon=True).start()
 
+    def warm(self, tid: str, midis) -> None:
+        """Render (tid, midi) buffers synchronously on the caller's thread.
+
+        For a handful of short buffers whose first render would otherwise land
+        on a beat (the calibration click). Unlike preload() this does not mark
+        a request, so it cannot raise the loading overlay for a one-frame
+        warm-up.
+        """
+        for midi in midis:
+            self._buffers(tid, midi)
+
     def _preload_work(self, tid: str, midis, gen: int) -> None:
         ok = False
         try:

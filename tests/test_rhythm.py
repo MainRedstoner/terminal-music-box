@@ -216,6 +216,37 @@ class Calibration(HeadlessCase):
         self.assertGreaterEqual(self.engine.active(), 3)
         self.assertGreater(self.screen.clock, 1.2)
 
+    def test_clicks_are_armed_ahead_of_the_beat(self):
+        c = self.screen
+        with mock.patch.object(self.engine, "play_note",
+                               wraps=self.engine.play_note) as pn:
+            self.run_until(lambda: c.clock >= 0.58, dt=0.005)
+        right = [call for call in pn.call_args_list
+                 if call.args[1] == c.PITCH[2]]
+        self.assertEqual(len(right), 1)
+        delay = right[0].kwargs["delay"]
+        self.assertGreater(delay, 0)
+        self.assertLessEqual(delay, int(c.LOOKAHEAD * self.engine.sr))
+        self.assertGreaterEqual(delay, int(0.04 * self.engine.sr))
+
+    def test_the_drawing_cursor_does_not_run_ahead_of_the_beat(self):
+        c = self.screen
+        self.run_until(lambda: c.clock >= 0.58, dt=0.005)
+        self.assertEqual(c._sched[2], 2)  # the 0.6 s click is already armed
+        self.assertEqual(c._next[2], 1)   # but its note is still on the line
+        self.run_until(lambda: c.clock >= 0.61, dt=0.005)
+        self.assertEqual(c._next[2], 2)
+
+    def test_reset_rearms_the_scheduler_and_drops_armed_clicks(self):
+        c = self.screen
+        self.run_until(lambda: c.clock >= 0.58, dt=0.005)
+        self.assertEqual(c._sched[2], 2)
+        self.assertGreater(self.engine.active(), 0)
+        self.press("r")
+        self.assertEqual(c._sched, [1, 1, 1])
+        self.assertEqual(c._next, [1, 1, 1])
+        self.assertEqual(self.engine.active(), 0)
+
     def test_twelve_taps_on_the_beat_calibrate_near_zero(self):
         self.tap_on_beat(12)
         c = self.screen
