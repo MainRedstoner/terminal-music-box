@@ -252,6 +252,23 @@ class Calibration(HeadlessCase):
         self.press("j")  # the calibration lanes are only the first three keys
         self.assertEqual(self.screen.offsets, [])
 
+    def test_done_requires_every_lane(self):
+        # Right-lane spam fills the sample counter but cannot finish: the
+        # sparse lanes carry the congruence classes that resolve the fold.
+        c = self.screen
+        for k in range(1, 13):
+            self.run_until(lambda: c.clock >= k * c.GAPS[2], dt=0.005)
+            self.tap(c.lane_keys[2], dt=0.005)
+        self.assertEqual(len(c.offsets), 12)
+        self.assertFalse(c.done)
+        self.assertEqual(c.status, self.app.theme.t("rhythm.calib_need_lanes"))
+        self.run_until(lambda: c.clock >= 7 * c.GAPS[1], dt=0.005)
+        self.tap(c.lane_keys[1], dt=0.005)
+        self.run_until(lambda: c.clock >= 4 * c.GAPS[0], dt=0.005)
+        self.tap(c.lane_keys[0], dt=0.005)
+        self.assertTrue(c.done)
+        self.assertLessEqual(abs(self.cfg.latency_ms), 10)
+
     def test_large_offset_with_jitter_still_resolves(self):
         # Hits alternating around +0.75 s across the three lanes: fast-lane
         # samples fold to +0.13/+0.17, the 0.75 lane to -0.02/+0.02, the

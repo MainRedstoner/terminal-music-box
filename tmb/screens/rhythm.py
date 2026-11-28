@@ -12,7 +12,7 @@ from ..ui import (center_text, draw_box, draw_button, draw_menu_row,
 
 # Auto-repeat debounce for the calibration screen on legacy terminals (no
 # key-up events: POSIX/macOS conventions; Windows and kitty report releases
-# and never reach this path). Below the beat gaps (0.6-0.75 s), so genuine
+# and never reach this path). Below the note spacings (0.6-2.4 s), so genuine
 # taps are never swallowed, but not above the OS repeat delay (0.5-0.66 s) —
 # raising it that far would eat real taps instead. A physical hold can
 # therefore still land ONE phantom sample (the first repeat, +0.5 s or so);
@@ -367,19 +367,20 @@ class RhythmCalibScreen(Screen):
     # the NEAREST note, anything later than half a spacing folds onto the
     # next one and flips sign (a true +500 ms reads as -100 ms on the 0.6 s
     # lane — on high-latency machines every press was "judged as the next
-    # note"). No single spacing works: a fast one cannot see past ±300 ms, a
-    # slow one is hard to follow. So this plays like a mini rhythm game:
-    # THREE lanes whose notes land at different intervals. Folded samples
-    # pin the true offset modulo each lane's interval, and within ±2 s
-    # exactly one value satisfies all three — joint solutions repeat only
-    # every lcm(0.6, 0.75, 1.05) = 21 s. Each hit votes for its congruence
-    # class, so tap jitter and a neglected lane cost a few votes, never the
-    # answer.
-    GAPS = (0.6, 0.75, 1.05)
-    PITCH = (88, 84, 80)  # one voice per lane: the polyrhythm is audible
+    # note"). The lanes play ONE clean beat — right lane every beat, middle
+    # every 2nd, left every 4th, all on the same grid — so the field reads
+    # like a drum pattern instead of three interleaved polyrhythms. The
+    # sparse left lane is what sees past the fold: its samples pin the
+    # offset modulo 2.4 s, unique within ±1.15 s, while the dense right
+    # lane keeps the pulse and refines the median. Because the classes nest
+    # (2.4 = 4 x 0.6), right/middle votes alone cannot tell L from L+1.2 —
+    # the resolver lets the sparsest sampled lane veto candidates, and a run
+    # only counts when every lane was hit at least once.
+    GAPS = (2.4, 1.2, 0.6)  # left, middle, right: a note every 4/2/1 beats
+    PITCH = (80, 84, 88)    # one voice per lane: low left, bright right
     TARGET = 12
-    SEARCH = 2.0    # < lcm(GAPS) / 2: the three-moduli answer is unique
-    APPROACH = 1.2  # seconds a falling note stays visible
+    SEARCH = 1.15   # < lcm(GAPS) / 2 = 1.2: the coarsest-lane answer is unique
+    APPROACH = 1.6  # seconds a falling note stays visible (game default)
     FLASH = 0.15    # seconds a lane stays lit after a hit
 
     def enter(self, **kw) -> None:
@@ -395,6 +396,7 @@ class RhythmCalibScreen(Screen):
         self._last_tap: dict = {}
         self._next = [1, 1, 1]    # next note index per lane (note k at k*gap)
         self._flash = [0.0, 0.0, 0.0]
+        self._lane_hits = [0, 0, 0]
         keys = list(self.config.rhythm_keys)
         if len(keys) < 3:
             keys += [k for k in ("a", "s", "d", "j", "k", "l") if k not in keys]
@@ -445,21 +447,28 @@ class RhythmCalibScreen(Screen):
     def _tap(self, lane: int) -> None:
         gap = self.GAPS[lane]
         # Fold to the nearest note of THIS lane: a late hit lands on the
-        # next note but keeps its congruence modulo the lane's interval.
+        # next note but keeps its congruence modulo the lane's spacing.
         k = round(self.clock / gap)
         s = self.clock - k * gap
         self._samples.append((s, gap))
         self.offsets.append(s)
         self.last_off = s
         self._flash[lane] = self.clock
+        self._lane_hits[lane] += 1
         self.est = self._resolve()
         if len(self._samples) >= self.TARGET:
-            self.done = True
-            ms = round(self.est * 1000)
-            self.config.latency_ms = ms
-            self.config.save()
-            self.status = self.theme.t("rhythm.calib_done", ms=ms)
-            self.status_fg = C.green
+            if min(self._lane_hits) >= 1:
+                self.done = True
+                ms = round(self.est * 1000)
+                self.config.latency_ms = ms
+                self.config.save()
+                self.status = self.theme.t("rhythm.calib_done", ms=ms)
+                self.status_fg = C.green
+            else:
+                # Full sample count, but a lane nobody hit: its congruence
+                # class is the one that resolves the fold.
+                self.status = self.theme.t("rhythm.calib_need_lanes")
+                self.status_fg = C.cyan
 
     def _votes_for(self, c: float) -> int:
         # Samples back c when it sits in their congruence class modulo the
@@ -471,9 +480,12 @@ class RhythmCalibScreen(Screen):
         return v
 
     def _resolve(self) -> float:
-        # Unfold every sample by whole gaps and keep the value that the most
-        # samples agree on; until another lane's samples arrive every
-        # candidate ties and the display falls back to the naive
+        # Unfold every sample by whole spacings and keep the value that the
+        # most samples agree on. The spacings nest (2.4 = 4 x 0.6), so a
+        # coarse lane's samples back every candidate that is right modulo a
+        # finer spacing too — right/middle votes alone cannot tell L from
+        # L+1.2. The sparsest lane with samples therefore vetoes candidates
+        # first; until it is hit the display falls back to the naive
         # nearest-note reading.
         cands = []
         for s, gap in self._samples:
@@ -481,6 +493,10 @@ class RhythmCalibScreen(Screen):
                 L = s + gap * m
                 if abs(L) <= self.SEARCH:
                     cands.append(L)
+        for gap in self.GAPS:
+            if any(g == gap for _s, g in self._samples):
+                cands = [c for c in cands if self._votes_for_gap(c, gap)]
+                break
         best_v, best_L = 0, 0.0
         for c in cands:
             v = self._votes_for(c)
@@ -491,6 +507,11 @@ class RhythmCalibScreen(Screen):
         pool = [c for c in cands
                 if abs(c - best_L) <= 0.15 and self._votes_for(c) >= best_v - 1]
         return median(pool)
+
+    def _votes_for_gap(self, c: float, gap: float) -> bool:
+        """True when any sample of this lane's spacing backs candidate c."""
+        return any(abs(((c - s + gap / 2) % gap) - gap / 2) < 0.1
+                   for s, g in self._samples if g == gap)
 
     def _reset(self) -> None:
         self.config.latency_ms = 0
@@ -503,6 +524,7 @@ class RhythmCalibScreen(Screen):
         self.clock = 0.0
         self._next = [1, 1, 1]
         self._flash = [0.0, 0.0, 0.0]
+        self._lane_hits = [0, 0, 0]
         self._held = set()
         self._last_tap = {}
         self.status = self.theme.t("rhythm.calib_reset")
@@ -550,8 +572,14 @@ class RhythmCalibScreen(Screen):
                     k += 1
                 lc = C.gold if flash[i] else C.judge
                 scr.fill(lx, line_y, lane_w, 1, bar, lc, None, flash[i])
-                scr.text(lx, line_y + 1, self.lane_keys[i].upper().center(lane_w),
-                         C.gold if flash[i] else C.cyan, None, flash[i])
+                # Key plus hit count: a lane still at x0 is the one whose
+                # congruence class is missing from the run.
+                mark = "×" if uni else "x"
+                label = ("%s%s%d" % (self.lane_keys[i].upper(), mark,
+                                     self._lane_hits[i])).center(lane_w)
+                lfg = C.gold if flash[i] else (C.white if self._lane_hits[i]
+                                               else C.dim)
+                scr.text(lx, line_y + 1, label, lfg, None, flash[i])
             y = line_y + 2
         else:
             y = top + 2
