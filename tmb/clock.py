@@ -23,7 +23,21 @@ _ALL = 0x1F0003       # TIMER_ALL_ACCESS
 
 if _nt:
     import ctypes as _ct
+    from ctypes import wintypes as _wt
     _k32 = _ct.windll.kernel32
+    # Without prototypes ctypes passes a 32-bit int where kernel32 expects a
+    # 64-bit HANDLE (and guesses at every other argument). That is only safe
+    # while the handle happens to fit in 32 bits, so declare the real
+    # signatures instead of relying on the guess.
+    _k32.CreateWaitableTimerExW.restype = _wt.HANDLE
+    _k32.CreateWaitableTimerExW.argtypes = (
+        _wt.LPVOID, _wt.LPCWSTR, _wt.DWORD, _wt.DWORD)
+    _k32.SetWaitableTimer.restype = _wt.BOOL
+    _k32.SetWaitableTimer.argtypes = (
+        _wt.HANDLE, _ct.POINTER(_ct.c_longlong), _wt.LONG, _wt.LPVOID,
+        _wt.LPVOID, _wt.BOOL)
+    _k32.WaitForSingleObject.restype = _wt.DWORD
+    _k32.WaitForSingleObject.argtypes = (_wt.HANDLE, _wt.DWORD)
 
 _local = threading.local()
 
@@ -51,7 +65,10 @@ def sleep(seconds: float) -> None:
         due = _ct.c_longlong(-int(seconds * 1e7))  # negative = relative, 100 ns
         # byref is mandatory: without argtypes a plain c_longlong is passed
         # BY VALUE, so SetWaitableTimer would read its VALUE as the pointer.
-        _k32.SetWaitableTimer(h, _ct.byref(due), 0, None, None, False)
-        _k32.WaitForSingleObject(h, _INFINITE)
-        return
+        if _k32.SetWaitableTimer(h, _ct.byref(due), 0, None, None, False):
+            _k32.WaitForSingleObject(h, _INFINITE)
+            return
+        # Arming failed, so the timer will never signal and waiting on it
+        # would freeze this thread (the pacer or the mixer) forever. Fall
+        # through to the OS sleep — coarse beats deadlocked.
     time.sleep(seconds)

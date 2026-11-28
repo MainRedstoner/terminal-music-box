@@ -15,10 +15,11 @@ class Recorder:
     def __init__(self):
         self.due = None
         self.waits = 0
+        self.armed = True
 
     def SetWaitableTimer(self, h, due, period, a, b, c):
         self.due = due
-        return True
+        return self.armed
 
     def WaitForSingleObject(self, h, ms):
         self.waits += 1
@@ -31,6 +32,7 @@ class HighResolutionSleep(unittest.TestCase):
     def setUp(self):
         self.addCleanup(setattr, clock, "_local", threading.local())
 
+    @unittest.skipUnless(clock._nt, "needs kernel32")
     def test_sets_the_timer(self):
         rec = Recorder()
         with mock.patch.object(clock, "_nt", True), \
@@ -56,17 +58,30 @@ class HighResolutionSleep(unittest.TestCase):
             clock.sleep(0.003)
         self.assertEqual(calls, [0.003])
 
-    def test_non_positive_sleeps_do_nothing(self):
+    @unittest.skipUnless(clock._nt, "needs kernel32")
+    def test_a_timer_that_cannot_be_armed_falls_back(self):
+        # A failed SetWaitableTimer means the timer will never signal: waiting
+        # for it would block the pacer forever, so sleep() must not wait.
         rec = Recorder()
+        rec.armed = False
+        calls = []
         with mock.patch.object(clock, "_nt", True), \
              mock.patch.object(clock, "_timer", return_value=object()), \
              mock.patch.object(clock, "_k32", rec), \
+             mock.patch.object(clock.time, "sleep", side_effect=calls.append):
+            clock.sleep(0.003)
+        self.assertEqual(calls, [0.003])
+        self.assertEqual(rec.waits, 0)
+
+    def test_non_positive_sleeps_do_nothing(self):
+        with mock.patch.object(clock, "_timer") as timer, \
              mock.patch.object(clock.time, "sleep") as ts:
             clock.sleep(0)
             clock.sleep(-0.01)
-        self.assertEqual(rec.waits, 0)
+        self.assertEqual(timer.call_count, 0)
         self.assertEqual(ts.call_count, 0)
 
+    @unittest.skipUnless(clock._nt, "needs kernel32")
     def test_timer_is_thread_local(self):
         # The UI pacer and the mixer sleep in parallel; reprogramming a timer
         # another thread waits on would move that wait out from under it, so
