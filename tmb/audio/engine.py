@@ -16,6 +16,7 @@ from collections import deque
 from typing import Dict, List, Optional, Tuple
 
 from .backends import Backend, open_backend
+from ..clock import sleep as precise_sleep
 from .synth import SR, NoteBuffers, Timbre, fade_out, get_timbre, render_note, zeros
 
 Segment = Tuple[array, bool]
@@ -428,7 +429,7 @@ class AudioEngine:
                 target = self._t0 + self._samples / self.sr
                 dt = target - time.perf_counter()
                 if dt > 0:
-                    time.sleep(dt)
+                    precise_sleep(dt)
 
     def _buffers(self, tid: str, midi: int) -> NoteBuffers:
         key = (tid, midi)

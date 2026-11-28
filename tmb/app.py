@@ -6,6 +6,7 @@ import time
 from typing import Callable, Dict, Optional
 
 from .config import Config
+from .clock import sleep as precise_sleep
 from .events import KeyEvent, MouseEvent, ResizeEvent
 from .theme import theme_for
 from .ui import draw_loading_overlay
@@ -155,7 +156,7 @@ class App:
                 self.step()
                 remain = self._deadline - time.perf_counter()
                 if remain > 0.0:
-                    time.sleep(remain)
+                    precise_sleep(remain)
                     self._deadline += FRAME
                 else:
                     # Budget blown (slow frame, stall): re-anchor instead of

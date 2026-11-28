@@ -35,7 +35,10 @@ CTRL_MASK = 0x0004 | 0x0008  # right | left ctrl pressed
 # it, WaitForSingleObject timeouts and time.sleep both quantise to the tick
 # (measured: a 10 ms wait actually took 15-16 ms), which oscillates idle frame
 # times between ~16 and ~31 ms. Python < 3.11 needs this; newer interpreters
-# use a high-resolution waitable timer for sleep on their own.
+# use a high-resolution waitable timer for sleep on their own — and on older
+# ones the pacer and the mixer sleep through tmb.clock's own high-resolution
+# timer instead, so timeBeginPeriod is what keeps the WaitForSingleObject
+# timeouts here (console input wait) and in the winmm refill poll accurate.
 TIMER_PERIOD_MS = 1
 
 
