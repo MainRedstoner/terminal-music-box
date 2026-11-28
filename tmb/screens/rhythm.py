@@ -12,8 +12,8 @@ from ..ui import (center_text, draw_box, draw_button, draw_menu_row,
 
 # Auto-repeat debounce for the calibration screen on legacy terminals (no
 # key-up events: POSIX/macOS conventions; Windows and kitty report releases
-# and never reach this path). Below the 0.6 s beat period, so genuine taps
-# are never swallowed, but not above the OS repeat delay (0.5-0.66 s) —
+# and never reach this path). Below the beat gaps (0.6-0.75 s), so genuine
+# taps are never swallowed, but not above the OS repeat delay (0.5-0.66 s) —
 # raising it that far would eat real taps instead. A physical hold can
 # therefore still land ONE phantom sample (the first repeat, +0.5 s or so);
 # the median over 12 samples tolerates a single outlier, and the pre-debounce
@@ -360,32 +360,61 @@ class RhythmMenuScreen(Screen):
 
 
 class RhythmCalibScreen(Screen):
-    BPM = 100
-    PERIOD = 60.0 / BPM
-    TARGET = 12
+    # A tap's offset is only observable modulo the beat gap: judged to the
+    # NEAREST beat, anything later than half a gap folds onto the next one
+    # and flips sign (a true +500 ms reads as -100 ms at 100 BPM — on
+    # high-latency machines every press was "judged as the next beat"). No
+    # single gap works: a fast one cannot see past ±300 ms, a slow one is
+    # hard to tap along. So the pulse stays quick and runs TWO passes with
+    # different gaps (0.6 s, then 0.75 s): folded samples pin the true offset
+    # modulo 0.6 AND modulo 0.75, and within ±1.45 s exactly one value
+    # satisfies both — joint solutions repeat only every lcm 3.0 s. Each
+    # sample votes for its congruence class, so tap jitter and the rare fold
+    # across the pass transition cost a few votes, never the answer.
+    PASS_GAPS = (0.6, 0.75)
+    TAPS_PER_PASS = 6
+    TARGET = 12    # TAPS_PER_PASS * len(PASS_GAPS)
+    SEARCH = 1.45  # < lcm(PASS_GAPS) / 2: the two-moduli answer is unique
 
     def enter(self, **kw) -> None:
         self.clock = 0.0
         self._beat = 0
         self.offsets = []
+        self._samples: list = []  # (folded offset, congruence gap) per tap
+        self.est = None
         self.last_off = None
         self.done = False
         self.status = ""
         self.status_fg = C.green
+        self._pass2_shown = False
         self._held: set = set()
         self._last_tap: dict = {}
 
     def exit(self) -> None:
         self.audio.stop_all()
 
+    def beat_time(self, k: int) -> float:
+        """Scheduled time of beat k: TAPS_PER_PASS beats on the fast gap,
+        then the slow one takes over. Beat TAPS_PER_PASS itself still sits
+        on the fast grid, so folds onto it speak modulo the fast gap."""
+        fast, slow = self.PASS_GAPS
+        n = self.TAPS_PER_PASS
+        if k <= n:
+            return fast * k
+        return fast * n + slow * (k - n)
+
     def update(self, dt: float) -> None:
         if self.done:
             return
         self.clock += dt
-        while self._beat * self.PERIOD <= self.clock:
+        while self.beat_time(self._beat) <= self.clock:
             midi = 88 if self._beat % 4 == 0 else 84
             self.audio.play_note("bit", midi, 0.08)
             self._beat += 1
+        if not self._pass2_shown and self._beat >= self.TAPS_PER_PASS:
+            self._pass2_shown = True
+            self.status = self.theme.t("rhythm.calib_pass2")
+            self.status_fg = C.cyan
 
     def handle_key(self, ev: KeyEvent) -> None:
         if not ev.pressed:
@@ -413,27 +442,76 @@ class RhythmCalibScreen(Screen):
             self._last_tap[k] = self.clock
             self._tap()
 
+    def _nearest_beat(self, tau: float) -> int:
+        # update() has fired every beat <= clock, so tau falls between the
+        # last fired beat and the next one; a folded (very late) tap is
+        # closer to the next beat than to the last one.
+        b = max(1, self._beat)
+        return b - 1 if tau - self.beat_time(b - 1) < self.beat_time(b) - tau else b
+
     def _tap(self) -> None:
-        nearest = round(self.clock / self.PERIOD) * self.PERIOD
-        off = self.clock - nearest
-        self.last_off = off
-        self.offsets.append(off)
-        if len(self.offsets) >= self.TARGET:
+        tau = self.clock
+        k = self._nearest_beat(tau)
+        # A folded sample is congruent to the true offset modulo the gap it
+        # crossed — the gap BEFORE the beat it landed on. An unfolded sample
+        # is congruent modulo anything within tolerance, so the previous
+        # beat's pass stays right across the transition too, whose first
+        # slow beat still sits on the fast grid.
+        gap = self.PASS_GAPS[min(max(k - 1, 0) // self.TAPS_PER_PASS, 1)]
+        s = tau - self.beat_time(k)
+        self._samples.append((s, gap))
+        self.offsets.append(s)
+        self.last_off = s
+        self.est = self._resolve()
+        if len(self._samples) >= self.TARGET:
             self.done = True
-            ms = round(median(self.offsets) * 1000)
+            ms = round(self.est * 1000)
             self.config.latency_ms = ms
             self.config.save()
             self.status = self.theme.t("rhythm.calib_done", ms=ms)
             self.status_fg = C.green
 
+    def _votes_for(self, c: float) -> int:
+        # Samples back c when it sits in their congruence class modulo the
+        # gap they crossed (wrapped distance, tolerant of tap jitter).
+        v = 0
+        for s, gap in self._samples:
+            if abs(((c - s + gap / 2) % gap) - gap / 2) < 0.1:
+                v += 1
+        return v
+
+    def _resolve(self) -> float:
+        # Unfold every sample by whole gaps and keep the value that the most
+        # samples agree on; until the slow pass votes arrive every candidate
+        # ties and the display falls back to the naive nearest-beat reading.
+        cands = []
+        for s, gap in self._samples:
+            for m in (-2, -1, 0, 1, 2):
+                L = s + gap * m
+                if abs(L) <= self.SEARCH:
+                    cands.append(L)
+        best_v, best_L = 0, 0.0
+        for c in cands:
+            v = self._votes_for(c)
+            if v > best_v or (v == best_v and abs(c) < abs(best_L)):
+                best_v, best_L = v, c
+        # Refine inside the winning cluster: every sample contributes one
+        # candidate near the answer, so the median irons out tap jitter.
+        pool = [c for c in cands
+                if abs(c - best_L) <= 0.15 and self._votes_for(c) >= best_v - 1]
+        return median(pool)
+
     def _reset(self) -> None:
         self.config.latency_ms = 0
         self.config.save()
         self.offsets = []
+        self._samples = []
+        self.est = None
         self.last_off = None
         self.done = False
         self.clock = 0.0
         self._beat = 0
+        self._pass2_shown = False
         self._held = set()
         self._last_tap = {}
         self.status = self.theme.t("rhythm.calib_reset")
@@ -450,9 +528,14 @@ class RhythmCalibScreen(Screen):
         draw_box(scr, bx, top, bw, bh, th, fg=C.cyan,
                  title=th.t("rhythm.latency"), title_fg=C.yellow)
         by = top + bh - 4
-        phase = (self.clock % self.PERIOD) / self.PERIOD if not self.done else 0.0
+        b = self._beat
+        if not self.done and b >= 1:
+            t0 = self.beat_time(b - 1)
+            phase = (self.clock - t0) / (self.beat_time(b) - t0)
+        else:
+            phase = 0.0
         on = not self.done and phase < 0.2
-        est = round(median(self.offsets) * 1000) if self.offsets else self.config.latency_ms
+        est = round(self.est * 1000) if self.est is not None else self.config.latency_ms
         y = top + 1
 
         def row(s, fg, bold=False):

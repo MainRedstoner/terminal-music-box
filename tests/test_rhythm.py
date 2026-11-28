@@ -198,7 +198,7 @@ class Calibration(HeadlessCase):
     def tap_on_beat(self, count, offset=0.0):
         c = self.screen
         for k in range(1, count + 1):
-            self.run_until(lambda: c.clock >= k * c.PERIOD + offset, dt=0.005)
+            self.run_until(lambda: c.clock >= c.beat_time(k) + offset, dt=0.005)
             # A real tap is down+up: press() alone models holding the key,
             # which the calibration screen must (and now does) treat as one
             # tap plus auto-repeat, not twelve taps.
@@ -224,6 +224,34 @@ class Calibration(HeadlessCase):
         self.assertGreaterEqual(self.cfg.latency_ms, 90)
         self.assertLessEqual(self.cfg.latency_ms, 110)
 
+    def test_very_late_taps_do_not_fold_onto_the_next_beat(self):
+        # The reported bug: past half the 0.6 s gap this offset was judged
+        # onto the next beat and read as a NEGATIVE offset (-100 ms). The
+        # slow pass must resolve the fold back to the true +500 ms.
+        self.tap_on_beat(12, offset=0.5)
+        self.assertTrue(self.screen.done)
+        self.assertGreaterEqual(self.cfg.latency_ms, 480)
+        self.assertLessEqual(self.cfg.latency_ms, 520)
+
+    def test_large_offset_with_jitter_still_resolves(self):
+        # Taps alternating around +0.75 s: every sample folds (fast pass to
+        # +0.13/+0.17, slow pass to -0.02/+0.02), yet both fold sides propose
+        # the same congruence candidates, so the vote stays on ~+750 ms
+        # instead of blending into garbage.
+        c = self.screen
+        for k in range(1, 13):
+            off = 0.73 if k % 2 else 0.77
+            self.run_until(lambda: c.clock >= c.beat_time(k) + off, dt=0.005)
+            self.tap("j", dt=0.005)
+        self.assertTrue(c.done)
+        self.assertGreaterEqual(self.cfg.latency_ms, 730)
+        self.assertLessEqual(self.cfg.latency_ms, 770)
+
+    def test_the_slow_pass_announces_itself(self):
+        c = self.screen
+        self.run_until(lambda: c._beat >= c.TAPS_PER_PASS, dt=0.005)
+        self.assertIn(self.app.theme.t("rhythm.calib_pass2"), self.frame)
+
     def test_partial_taps_do_not_change_the_config(self):
         self.cfg.latency_ms = 7
         self.tap_on_beat(5)
@@ -247,7 +275,7 @@ class Calibration(HeadlessCase):
         self.assertEqual(self.read_config()["latency_ms"], 0)
         self.assertEqual(c.offsets, [])
         self.assertFalse(c.done)
-        self.assertLess(c.clock, c.PERIOD)
+        self.assertLess(c.clock, c.PASS_GAPS[0])
         self.assertEqual(c.status, self.app.theme.t("rhythm.calib_reset"))
 
     def test_mouse_reset_button(self):
