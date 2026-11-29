@@ -233,6 +233,7 @@ tmb/
   screens/         main_menu、freeplay、rhythm、rhythm_game、song_select、timbre_select
 tools/
   chart_studio.html  作谱 / 对齐 / 打包三合一的单文件网页(零依赖)
+  audio-doctor.py    Linux 声卡体检 / 一键修复的独立脚本(仅标准库)
 ```
 
 ### 跨平台输入
@@ -258,6 +259,8 @@ python -m unittest discover -s tests -v
 - 无声时检查 `aplay -l` 是否有输出设备;PipeWire 桌面环境下 `aplay`/`paplay` 均可。
   只装 `pulseaudio-utils` 不会启动服务:先用 `pactl info` 确认能连上
   PipeWire/PulseAudio,否则程序会改用 ALSA。
+- 彻底没声时跑 `python3 tools/audio-doctor.py`:扫声卡、混音器与占用 `/dev/snd`
+  的进程,给出可直接复制的修复命令,并能一键拉音量、清静音、切默认输出。
 
 ## 许可说明
 

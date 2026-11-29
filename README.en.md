@@ -302,6 +302,7 @@ tmb/
   screens/         main_menu, freeplay, rhythm, rhythm_game, song_select, timbre_select
 tools/
   chart_studio.html     chart / align / pack in one standalone web page (zero deps)
+  audio-doctor.py       Linux sound-card check-up / one-shot repair (stdlib only)
 ```
 
 ### Cross-platform input
@@ -330,6 +331,9 @@ card required.
 - No sound? Check `aplay -l` for an output device; on PipeWire desktops both
   `aplay` and `paplay` work. Installing `pulseaudio-utils` alone does not start
   a server -- check `pactl info` first; otherwise TMB falls back to ALSA.
+- Totally silent? Run `python3 tools/audio-doctor.py` — it scans cards, mixers and
+  the processes holding `/dev/snd`, prints copy-pasteable fixes, and can raise
+  volumes, clear mutes and switch the default output in one shot.
 
 ## License
 
