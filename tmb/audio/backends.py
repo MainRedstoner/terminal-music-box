@@ -262,6 +262,44 @@ class WinmmBackend(Backend):
             self._event = None
 
 
+class DelayedBackend(Backend):
+    """Simulates output latency for testing the latency calibration: PCM is
+    held back by `ms` before it reaches the real backend, so every sound
+    arrives exactly `ms` late — like a slow audio chain (Bluetooth, fat
+    shared-mode buffers). The mixer paces writes at real-time rate, so a
+    bounded backlog FIFO is a constant delay."""
+
+    def __init__(self, inner: Backend, ms: int):
+        self.inner = inner
+        self.blocking = inner.blocking
+        self.name = "delayed(%s)" % inner.name
+        self._ms = max(0, int(ms))
+        self._queue: deque = deque()
+        self._queued = 0
+        self._budget = 0  # delay budget in bytes, fixed at open()
+
+    def open(self, sr, ch):
+        self.sr, self.ch = sr, ch
+        self._budget = sr * ch * 2 * self._ms // 1000
+        self.inner.open(sr, ch)
+
+    def write(self, pcm: bytes) -> None:
+        self._queue.append(pcm)
+        self._queued += len(pcm)
+        # Feed the oldest chunks through while the backlog stays above the
+        # budget: everything except the last chunk waits exactly `ms`.
+        while self._queue and self._queued - len(self._queue[0]) >= self._budget:
+            head = self._queue.popleft()
+            self._queued -= len(head)
+            self.inner.write(head)
+
+    def close(self) -> None:
+        while self._queue:
+            self.inner.write(self._queue.popleft())
+        self._queued = 0
+        self.inner.close()
+
+
 def _warn_silent(msg: str) -> None:
     sys.stderr.write("tmb: %s\n" % msg)
 
@@ -285,7 +323,20 @@ def _pulse_available() -> bool:
 
 
 def open_backend(prefer: Optional[str] = None, sr: int = 44100, ch: int = 1,
-                 wav_path: Optional[str] = None) -> Backend:
+                 wav_path: Optional[str] = None, simulate_ms: int = 0) -> Backend:
+    """Pick the best available backend for this platform.
+
+    `simulate_ms` > 0 wraps the backend so all output arrives that many
+    milliseconds late (testing the latency calibration).
+    """
+    backend = _pick_backend(prefer, sr, ch, wav_path)
+    if simulate_ms > 0:
+        backend = DelayedBackend(backend, simulate_ms)
+    return backend
+
+
+def _pick_backend(prefer: Optional[str] = None, sr: int = 44100, ch: int = 1,
+                  wav_path: Optional[str] = None) -> Backend:
     """Pick the best available backend for this platform."""
     if prefer == "null":
         return NullBackend()

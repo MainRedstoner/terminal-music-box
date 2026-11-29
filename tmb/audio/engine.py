@@ -16,6 +16,7 @@ from collections import deque
 from typing import Dict, List, Optional, Tuple
 
 from .backends import Backend, open_backend
+from ..clock import sleep as precise_sleep
 from .synth import SR, NoteBuffers, Timbre, fade_out, get_timbre, render_note, zeros
 
 Segment = Tuple[array, bool]
@@ -428,7 +429,7 @@ class AudioEngine:
                 target = self._t0 + self._samples / self.sr
                 dt = target - time.perf_counter()
                 if dt > 0:
-                    time.sleep(dt)
+                    precise_sleep(dt)
 
     def _buffers(self, tid: str, midi: int) -> NoteBuffers:
         key = (tid, midi)
@@ -523,6 +524,17 @@ class AudioEngine:
             return
         threading.Thread(target=self._preload_work, args=(tid, todo, gen),
                          name="tmb-preload", daemon=True).start()
+
+    def warm(self, tid: str, midis) -> None:
+        """Render (tid, midi) buffers synchronously on the caller's thread.
+
+        For a handful of short buffers whose first render would otherwise land
+        on a beat (the calibration click). Unlike preload() this does not mark
+        a request, so it cannot raise the loading overlay for a one-frame
+        warm-up.
+        """
+        for midi in midis:
+            self._buffers(tid, midi)
 
     def _preload_work(self, tid: str, midis, gen: int) -> None:
         ok = False

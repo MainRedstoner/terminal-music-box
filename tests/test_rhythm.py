@@ -196,18 +196,56 @@ class Calibration(HeadlessCase):
     start_screen = "rhythm_calib"
 
     def tap_on_beat(self, count, offset=0.0):
+        """Hit `count` notes, cycling the three lanes, `offset` late each."""
         c = self.screen
-        for k in range(1, count + 1):
-            self.run_until(lambda: c.clock >= k * c.PERIOD + offset, dt=0.005)
+        hits = []
+        for n in range(count):
+            lane = n % len(c.GAPS)
+            k = n // len(c.GAPS) + 1
+            hits.append((k * c.GAPS[lane] + offset, lane))
+        hits.sort()
+        for t, lane in hits:
+            self.run_until(lambda: c.clock >= t, dt=0.005)
             # A real tap is down+up: press() alone models holding the key,
             # which the calibration screen must (and now does) treat as one
             # tap plus auto-repeat, not twelve taps.
-            self.tap("j", dt=0.005)
+            self.tap(c.lane_keys[lane], dt=0.005)
 
     def test_metronome_keeps_playing(self):
         self.advance(1.3)
         self.assertGreaterEqual(self.engine.active(), 3)
         self.assertGreater(self.screen.clock, 1.2)
+
+    def test_clicks_are_armed_ahead_of_the_beat(self):
+        c = self.screen
+        with mock.patch.object(self.engine, "play_note",
+                               wraps=self.engine.play_note) as pn:
+            self.run_until(lambda: c.clock >= 0.58, dt=0.005)
+        right = [call for call in pn.call_args_list
+                 if call.args[1] == c.PITCH[2]]
+        self.assertEqual(len(right), 1)
+        delay = right[0].kwargs["delay"]
+        self.assertGreater(delay, 0)
+        self.assertLessEqual(delay, int(c.LOOKAHEAD * self.engine.sr))
+        self.assertGreaterEqual(delay, int(0.04 * self.engine.sr))
+
+    def test_the_drawing_cursor_does_not_run_ahead_of_the_beat(self):
+        c = self.screen
+        self.run_until(lambda: c.clock >= 0.58, dt=0.005)
+        self.assertEqual(c._sched[2], 2)  # the 0.6 s click is already armed
+        self.assertEqual(c._next[2], 1)   # but its note is still on the line
+        self.run_until(lambda: c.clock >= 0.61, dt=0.005)
+        self.assertEqual(c._next[2], 2)
+
+    def test_reset_rearms_the_scheduler_and_drops_armed_clicks(self):
+        c = self.screen
+        self.run_until(lambda: c.clock >= 0.58, dt=0.005)
+        self.assertEqual(c._sched[2], 2)
+        self.assertGreater(self.engine.active(), 0)
+        self.press("r")
+        self.assertEqual(c._sched, [1, 1, 1])
+        self.assertEqual(c._next, [1, 1, 1])
+        self.assertEqual(self.engine.active(), 0)
 
     def test_twelve_taps_on_the_beat_calibrate_near_zero(self):
         self.tap_on_beat(12)
@@ -223,6 +261,64 @@ class Calibration(HeadlessCase):
         self.assertTrue(self.screen.done)
         self.assertGreaterEqual(self.cfg.latency_ms, 90)
         self.assertLessEqual(self.cfg.latency_ms, 110)
+
+    def test_very_late_taps_do_not_fold_onto_the_next_beat(self):
+        # The reported bug: past half the 0.6 s lane this hit was judged
+        # onto the next note and read as a NEGATIVE offset (-100 ms). The
+        # other lanes' spacings must resolve the fold to the true +500 ms.
+        self.tap_on_beat(12, offset=0.5)
+        self.assertTrue(self.screen.done)
+        self.assertGreaterEqual(self.cfg.latency_ms, 480)
+        self.assertLessEqual(self.cfg.latency_ms, 520)
+
+    def test_any_lane_key_registers_a_sample(self):
+        c = self.screen
+        self.assertEqual(c.lane_keys, self.cfg.rhythm_keys[:3])
+        self.run_until(lambda: c.clock >= c.GAPS[2], dt=0.005)
+        self.tap(c.lane_keys[2], dt=0.005)
+        self.assertEqual(len(c.offsets), 1)
+
+    def test_a_non_lane_key_registers_nothing(self):
+        self.run_until(lambda: self.screen.clock >= 0.7, dt=0.005)
+        self.press("j")  # the calibration lanes are only the first three keys
+        self.assertEqual(self.screen.offsets, [])
+
+    def test_done_requires_every_lane(self):
+        # Right-lane spam fills the sample counter but cannot finish: the
+        # sparse lanes carry the congruence classes that resolve the fold.
+        c = self.screen
+        for k in range(1, 13):
+            self.run_until(lambda: c.clock >= k * c.GAPS[2], dt=0.005)
+            self.tap(c.lane_keys[2], dt=0.005)
+        self.assertEqual(len(c.offsets), 12)
+        self.assertFalse(c.done)
+        self.assertEqual(c.status, self.app.theme.t("rhythm.calib_need_lanes"))
+        self.run_until(lambda: c.clock >= 7 * c.GAPS[1], dt=0.005)
+        self.tap(c.lane_keys[1], dt=0.005)
+        self.run_until(lambda: c.clock >= 4 * c.GAPS[0], dt=0.005)
+        self.tap(c.lane_keys[0], dt=0.005)
+        self.assertTrue(c.done)
+        self.assertLessEqual(abs(self.cfg.latency_ms), 10)
+
+    def test_large_offset_with_jitter_still_resolves(self):
+        # Hits alternating around +0.75 s across the three lanes: fast-lane
+        # samples fold to +0.13/+0.17, the 0.75 lane to -0.02/+0.02, the
+        # 1.05 lane to -0.32/-0.28 — every fold side still proposes the same
+        # congruence candidates, so the vote stays on ~+750 ms.
+        c = self.screen
+        hits = []
+        for n in range(12):
+            lane = n % len(c.GAPS)
+            k = n // len(c.GAPS) + 1
+            off = 0.73 if n % 2 else 0.77
+            hits.append((k * c.GAPS[lane] + off, lane))
+        hits.sort()
+        for t, lane in hits:
+            self.run_until(lambda: c.clock >= t, dt=0.005)
+            self.tap(c.lane_keys[lane], dt=0.005)
+        self.assertTrue(c.done)
+        self.assertGreaterEqual(self.cfg.latency_ms, 730)
+        self.assertLessEqual(self.cfg.latency_ms, 770)
 
     def test_partial_taps_do_not_change_the_config(self):
         self.cfg.latency_ms = 7
@@ -247,7 +343,7 @@ class Calibration(HeadlessCase):
         self.assertEqual(self.read_config()["latency_ms"], 0)
         self.assertEqual(c.offsets, [])
         self.assertFalse(c.done)
-        self.assertLess(c.clock, c.PERIOD)
+        self.assertLess(c.clock, c.GAPS[0])
         self.assertEqual(c.status, self.app.theme.t("rhythm.calib_reset"))
 
     def test_mouse_reset_button(self):
@@ -384,7 +480,7 @@ class CalibrationHolds(HeadlessCase):
 
     def _hold(self, presses=14, dt=0.033):
         for _ in range(presses):
-            self.term.key("j")          # key-down only, no release
+            self.term.key("a")          # key-down only, no release; lane key
             self.app.step(dt)
 
     def test_a_held_key_registers_one_tap_when_releases_exist(self):
@@ -410,7 +506,7 @@ class CalibrationHolds(HeadlessCase):
         # cover that initial delay, or phantom taps survive it and pollute
         # the persisted latency.
         self.run_until(lambda: self.screen.clock >= 0.3, dt=0.005)
-        self.term.key("j")                  # the press
+        self.term.key("a")                  # the press (a calibration lane key)
         self.app.step(0.005)
         self.app.step(0.25)                 # repeat delay: silence
         for _ in range(24):

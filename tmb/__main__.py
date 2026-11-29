@@ -11,8 +11,8 @@ from .config import Config
 from .screens import register_all
 
 
-def make_app(terminal, audio_backend=None, wav=None, config=None):
-    backend = open_backend(prefer=audio_backend, wav_path=wav)
+def make_app(terminal, audio_backend=None, wav=None, config=None, latency_ms=0):
+    backend = open_backend(prefer=audio_backend, wav_path=wav, simulate_ms=latency_ms)
     audio = AudioEngine(backend=backend)
     cfg = config if config is not None else Config.load()
     app = App(terminal, audio, cfg)
@@ -108,6 +108,9 @@ def main(argv=None) -> int:
     p.add_argument("--demo", action="store_true", help="run a headless scripted demo")
     p.add_argument("--no-kitty", action="store_true",
                    help="skip kitty keyboard protocol negotiation (testing)")
+    p.add_argument("--latency-ms", type=int, default=0, metavar="MS",
+                   help="simulate MS of audio output delay, to test the "
+                        "latency calibration as on a very slow machine")
     args = p.parse_args(argv)
 
     if args.demo:
@@ -120,7 +123,7 @@ def main(argv=None) -> int:
     prefer = None if args.audio == "auto" else args.audio
     from .terminal import Terminal
     term = Terminal(no_kitty=args.no_kitty)
-    app = make_app(term, prefer, args.wav, cfg)
+    app = make_app(term, prefer, args.wav, cfg, latency_ms=args.latency_ms)
     if not sys.stdout.isatty():
         sys.stderr.write("tmb needs an interactive terminal (try --demo for headless).\n")
         return 1

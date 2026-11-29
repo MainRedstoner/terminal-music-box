@@ -287,6 +287,14 @@ class Preload(unittest.TestCase):
         self.assertTrue(self._wait_cache(("bit", 62)))
         self.assertEqual(set(self.eng._cache), {("bit", 60), ("bit", 62)})
 
+    def test_warm_renders_now_without_starting_a_preload(self):
+        # The calibration screen warms its click synchronously; that must not
+        # register as a preload request (which would flash the loading popup).
+        self.eng.warm("bit", (80, 84))
+        self.assertEqual(set(self.eng._cache), {("bit", 80), ("bit", 84)})
+        active, _done, _total = self.eng.preload_status()
+        self.assertFalse(active)
+
     def test_a_newer_preload_supersedes_the_running_one(self):
         # Hold the first request's render open until the newer request has
         # been issued: supersede must stop it after the one in-flight note.
