@@ -15,3 +15,6 @@ venv/
 .agents/
 .pytest_cache/
 external_songs/
+
+# Whole-disk images and extracted Raspberry Pi system backups (tens of GB)
+/pi-backup*/
