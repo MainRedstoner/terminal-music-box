@@ -1,0 +1,19 @@
+# Normalise line endings: LF in the repository and in every checkout.
+# Without this a Windows checkout (core.autocrlf=true) writes CRLF, and WSL
+# with autocrlf=false then reports every tracked file as modified.
+* text=auto eol=lf
+
+# Windows-only launchers keep CRLF.
+*.bat text eol=crlf
+*.cmd text eol=crlf
+*.ps1 text eol=crlf
+
+# Binary assets stay byte-for-byte.
+*.wav   binary
+*.mp3   binary
+*.ogg   binary
+*.png   binary
+*.jpg   binary
+*.ico   binary
+*.ttf   binary
+*.woff2 binary
