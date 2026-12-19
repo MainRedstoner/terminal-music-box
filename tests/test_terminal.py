@@ -199,12 +199,28 @@ class Dispatch(unittest.TestCase):
         with mock.patch("tmb.terminal.os.name", "posix"):
             with mock.patch("tmb.term_posix.PosixBackend") as cls:
                 make_backend(no_kitty=True)
-                cls.assert_called_once_with(no_kitty=True)
+                cls.assert_called_once_with(no_kitty=True, fix_ime_repeat=False)
+
+    def test_make_backend_passes_fix_ime_repeat_to_posix(self):
+        with mock.patch("tmb.terminal.os.name", "posix"):
+            with mock.patch("tmb.term_posix.PosixBackend") as cls:
+                make_backend(fix_ime_repeat=True)
+                cls.assert_called_once_with(no_kitty=False, fix_ime_repeat=True)
 
     def test_terminal_defaults_to_the_platform_backend(self):
         with mock.patch("tmb.terminal.make_backend") as mk:
             Terminal()
-            mk.assert_called_once_with(False)
+            mk.assert_called_once_with(False, False)
+
+    def test_terminal_passes_fix_ime_repeat(self):
+        with mock.patch("tmb.terminal.make_backend") as mk:
+            Terminal(fix_ime_repeat=True)
+            mk.assert_called_once_with(False, True)
+
+    @unittest.skipUnless(os.name != "nt", "PosixBackend needs termios")
+    def test_posix_collapser_is_opt_in(self):
+        self.assertIsNone(PosixBackend()._collapser)
+        self.assertIsNotNone(PosixBackend(fix_ime_repeat=True)._collapser)
 
 
 if __name__ == "__main__":

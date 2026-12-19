@@ -204,8 +204,11 @@ class RhythmGameScreen(Screen):
                 self.last_press[k] = self.clock
                 # Auto-repeat must not judge twice. Kitty reports it explicitly;
                 # Windows/console backends only report a second key-down for a
-                # key that is still held, so `held` catches those too.
-                if held or ev.repeat:
+                # key that is still held, so `held` catches those too. Legacy
+                # POSIX has no key-up, so a held key's repeat and a fast re-tap
+                # are indistinguishable: there we judge every press (rapid taps
+                # stay playable; holding re-judges at the repeat rate).
+                if (self.app.release_events() and held) or ev.repeat:
                     return
                 self._hit_lane(self.key_lane[k])
             return

@@ -322,7 +322,7 @@ class PosixBackend:
     name = "posix"
     release_events = False  # set True when the kitty protocol is negotiated
 
-    def __init__(self, no_kitty=False):
+    def __init__(self, no_kitty=False, fix_ime_repeat=False):
         import termios
         import tty
         self._termios = termios
@@ -334,7 +334,10 @@ class PosixBackend:
         self._old_handler = None
         self._no_kitty = no_kitty  # --no-kitty: test the legacy-key paths
         self._kitty = False
-        self._collapser = _RepeatCollapser()
+        # --fix-ime-repeat: opt-in collapse of IME release+press auto-repeat
+        # pairs (fcitx5 on Wayland). Off by default so the grace-window key-up
+        # latency it adds only affects users who actually hit that bug.
+        self._collapser = _RepeatCollapser() if fix_ime_repeat else None
         self._diag_log = None
         path = os.environ.get("TMB_LOG_INPUT")
         if path:
@@ -565,4 +568,6 @@ class PosixBackend:
             self._resized = False
             w, h = self.size()
             events.append(ResizeEvent(w, h))
-        return self._collapser.feed(events)
+        if self._collapser is not None:
+            events = self._collapser.feed(events)
+        return events

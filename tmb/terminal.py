@@ -23,17 +23,18 @@ _MOUSE_ON = "\x1b[?1000h\x1b[?1002h\x1b[?1006h"
 _MOUSE_OFF = "\x1b[?1006l\x1b[?1002l\x1b[?1000l"
 
 
-def make_backend(no_kitty=False):
+def make_backend(no_kitty=False, fix_ime_repeat=False):
     if os.name == "nt":
         from .term_win import WindowsBackend
         return WindowsBackend()  # win32 console API: no kitty protocol involved
     from .term_posix import PosixBackend
-    return PosixBackend(no_kitty=no_kitty)
+    return PosixBackend(no_kitty=no_kitty, fix_ime_repeat=fix_ime_repeat)
 
 
 class Terminal:
-    def __init__(self, backend=None, no_kitty=False):
-        self.backend = backend if backend is not None else make_backend(no_kitty)
+    def __init__(self, backend=None, no_kitty=False, fix_ime_repeat=False):
+        self.backend = backend if backend is not None else make_backend(
+            no_kitty, fix_ime_repeat)
         self.screen: Optional[Screen] = None
         self._buf: List[str] = []
         self._alt = False

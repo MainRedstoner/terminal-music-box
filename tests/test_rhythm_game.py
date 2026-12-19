@@ -232,6 +232,20 @@ class Judgment(Game):
         hit.assert_not_called()
         self.assertEqual(g.judged, 1)
 
+    def test_legacy_fast_taps_each_judge(self):
+        # Legacy POSIX has no key-up: a fast re-tap and auto-repeat are the same
+        # plain press, so every press judges (rapid taps stay playable; holding
+        # re-judges at the repeat rate — the accepted legacy trade-off).
+        self.term.release_events = False
+        self.start_play()
+        g = self.game
+        key = self.lane_key(g.notes[0])
+        self.at(g.notes[0].time)
+        with mock.patch.object(g, "_hit_lane") as hit:
+            for _ in range(6):
+                self.press(key)
+        self.assertEqual(hit.call_count, 6)
+
     def test_legacy_terminal_expires_the_pressed_key_look(self):
         self.term.release_events = False
         self.start_play()

@@ -172,6 +172,24 @@ class FreePlay(HeadlessCase):
         self.advance(0.15, dt=0.05)
         self.assertEqual(self.engine.active(), 1)
 
+    def test_legacy_fast_taps_each_play(self):
+        # Legacy has no key-up, so a fast re-tap and auto-repeat are the same
+        # plain press. Rather than swallow rapid tapping, every press plays.
+        self.term.release_events = False
+        for _ in range(6):
+            self.press("a", dt=0.03)
+        self.assertEqual(self.engine.active(), 6)
+
+    def test_legacy_held_key_retriggers_at_the_repeat_rate(self):
+        # The accepted legacy trade-off: with no dedup, holding a key sounds
+        # every auto-repeat press instead of one sustained note.
+        self.term.release_events = False
+        self.press("a")
+        for _ in range(5):
+            self.advance(0.04, dt=0.02)
+            self.press("a")
+        self.assertEqual(self.engine.active(), 6)
+
     def test_key_up_of_non_play_keys_is_safe(self):
         self.release("enter")
         self.release("ctrl+x")
