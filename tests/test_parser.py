@@ -6,7 +6,8 @@ import unittest
 from unittest import mock
 
 from tmb.events import KeyEvent, MouseEvent
-from tmb.term_posix import _Parser, _parse_flags_reply, under_wsl
+from tmb.term_posix import (_Parser, _RepeatCollapser, _parse_flags_reply,
+                            MIN_REPEAT_HOLD, REPEAT_PAIR_GRACE, under_wsl)
 
 
 def keys(events):
@@ -271,6 +272,118 @@ class ParserUtf8(unittest.TestCase):
     def test_invalid_bytes_do_not_crash(self):
         ev = self.p.feed(b"\xff\xfe")
         self.assertIsInstance(ev, list)
+
+
+class RepeatCollapser(unittest.TestCase):
+    """IME auto-repeat arrives as release+press pairs; collapse them to repeats.
+
+    Auto-repeat only happens on a key held past the repeat delay, so the
+    collapser only applies its grace window to releases of long-held keys;
+    short taps release immediately and are never swallowed.
+    """
+
+    def setUp(self):
+        self.now = 100.0
+        self.c = _RepeatCollapser(clock=lambda: self.now)
+
+    def feed(self, *events):
+        return self.c.feed(list(events))
+
+    def hold(self, key="a"):
+        """Press and keep the key down past the auto-repeat threshold."""
+        out = self.feed(KeyEvent(key))
+        self.now += MIN_REPEAT_HOLD + 0.35  # ~0.6 s, like the repeat delay
+        return out
+
+    def test_press_passes_through(self):
+        self.assertEqual(self.feed(KeyEvent("a")), [KeyEvent("a")])
+
+    def test_genuine_repeat_passes_through(self):
+        self.assertEqual(self.feed(KeyEvent("a", repeat=True)),
+                         [KeyEvent("a", repeat=True)])
+
+    def test_tap_release_is_emitted_immediately(self):
+        self.feed(KeyEvent("a"))
+        self.now += 0.03  # a short tap, well under the repeat delay
+        self.assertEqual(self.feed(KeyEvent("a", pressed=False)),
+                         [KeyEvent("a", pressed=False)])
+
+    def test_rapid_same_key_taps_are_never_swallowed(self):
+        # 30 Hz tapping: release->next-press gap (~16 ms) is inside the grace
+        # window, but each press is a short tap, so every tap must still sound.
+        out = []
+        for _ in range(12):
+            out += self.feed(KeyEvent("a"))
+            self.now += 0.016
+            out += self.feed(KeyEvent("a", pressed=False))
+            self.now += 0.017
+        presses = [e for e in out if e.pressed and not e.repeat]
+        self.assertEqual(len(presses), 12)
+        self.assertFalse(any(e.repeat for e in out))
+
+    def test_held_release_then_press_same_batch_is_a_repeat(self):
+        self.hold()
+        self.assertEqual(
+            self.feed(KeyEvent("a", pressed=False), KeyEvent("a")),
+            [KeyEvent("a", repeat=True)])
+
+    def test_collapse_engages_just_above_min_hold(self):
+        # An aggressive (short) repeat delay still counts as a hold.
+        self.feed(KeyEvent("a"))
+        self.now += MIN_REPEAT_HOLD + 0.01
+        self.assertEqual(
+            self.feed(KeyEvent("a", pressed=False), KeyEvent("a")),
+            [KeyEvent("a", repeat=True)])
+
+    def test_held_release_alone_is_emitted_after_the_grace(self):
+        self.hold()
+        self.assertEqual(self.feed(KeyEvent("a", pressed=False)), [])
+        self.now += REPEAT_PAIR_GRACE + 0.001
+        self.assertEqual(self.feed(), [KeyEvent("a", pressed=False)])
+
+    def test_held_release_then_press_within_grace_across_feeds_is_a_repeat(self):
+        self.hold()
+        self.assertEqual(self.feed(KeyEvent("a", pressed=False)), [])
+        self.now += REPEAT_PAIR_GRACE * 0.5
+        self.assertEqual(self.feed(KeyEvent("a")), [KeyEvent("a", repeat=True)])
+
+    def test_held_release_then_press_after_grace_is_a_real_repress(self):
+        self.hold()
+        self.assertEqual(self.feed(KeyEvent("a", pressed=False)), [])
+        self.now += REPEAT_PAIR_GRACE + 0.001
+        self.assertEqual(self.feed(KeyEvent("a")),
+                         [KeyEvent("a", pressed=False), KeyEvent("a")])
+
+    def test_held_key_stream_is_one_press_plus_repeats(self):
+        # fcitx5: initial press, then a release+press pair per repeat tick.
+        out = self.hold()
+        for _ in range(10):
+            self.now += 0.04
+            out += self.feed(KeyEvent("a", pressed=False), KeyEvent("a"))
+        self.assertEqual(out, [KeyEvent("a")] + [KeyEvent("a", repeat=True)] * 10)
+        # The real key-up at the end is a lone release.
+        self.now += 0.04
+        self.assertEqual(self.feed(KeyEvent("a", pressed=False)), [])
+        self.now += REPEAT_PAIR_GRACE + 0.001
+        self.assertEqual(self.feed(), [KeyEvent("a", pressed=False)])
+
+    def test_different_keys_do_not_collapse(self):
+        self.hold("a")
+        self.assertEqual(
+            self.feed(KeyEvent("a", pressed=False), KeyEvent("s")),
+            [KeyEvent("s")])
+        self.now += REPEAT_PAIR_GRACE + 0.001
+        self.assertEqual(self.feed(), [KeyEvent("a", pressed=False)])
+
+    def test_non_key_events_pass_through(self):
+        m = MouseEvent(1, 2, 0, "press")
+        self.assertEqual(self.feed(m), [m])
+
+    def test_double_release_flushes_the_first(self):
+        self.hold()
+        self.assertEqual(
+            self.feed(KeyEvent("a", pressed=False), KeyEvent("a", pressed=False)),
+            [KeyEvent("a", pressed=False)])
 
 
 if __name__ == "__main__":

@@ -14,7 +14,7 @@ import select
 import signal
 import sys
 import time
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 from .events import (KeyEvent, MouseEvent, ResizeEvent, Event,
                      UP, DOWN, LEFT, RIGHT, HOME, END, PGUP, PGDN, DELETE,
@@ -233,6 +233,80 @@ class _Parser:
         return MouseEvent(x, y, btn, "press" if press else "release")
 
 
+# Some IME / compositor combinations — notably fcitx5 on Wayland (niri, sway) —
+# deliver keyboard auto-repeat as a key-release immediately followed by a
+# key-press of the same key, instead of a repeat event. Left alone, every such
+# pair reads as a real key-up + key-down and re-triggers the note, so a held
+# key machine-guns at the repeat rate. Collapse a release that is followed by a
+# press of the same key within a short grace window back into a single repeat.
+REPEAT_PAIR_GRACE = 0.05
+# Auto-repeat only begins after the terminal's repeat delay (typically 600 ms,
+# rarely below 250 ms), so a key released sooner than this was tapped, not held:
+# emit that release immediately, with no grace window. Otherwise rapid same-key
+# tapping — whose release->next-press gap can fall inside the grace window —
+# would be mistaken for auto-repeat and swallowed. Kept well below any realistic
+# repeat delay so the collapse still engages for genuine auto-repeat.
+MIN_REPEAT_HOLD = 0.15
+
+
+class _RepeatCollapser:
+    """Turn IME release+press auto-repeat pairs back into repeat events.
+
+    A release of a key that has been held at least `min_hold` seconds is held
+    for a further `grace` seconds before being emitted, so a press of the same
+    key arriving right after it (the IME's auto-repeat) cancels the release and
+    is reported as a repeat instead — the key never really went up. A release
+    with no matching press is emitted once the window expires (<= `grace` of
+    added key-up latency). A key released before `min_hold` is a tap: its
+    release is emitted at once, so fast tapping is never collapsed.
+    """
+
+    def __init__(self, clock=time.monotonic, grace: float = REPEAT_PAIR_GRACE,
+                 min_hold: float = MIN_REPEAT_HOLD):
+        self._clock = clock
+        self._grace = grace
+        self._min_hold = min_hold
+        self._pending: Dict[str, float] = {}
+        self._press_at: Dict[str, float] = {}
+
+    def feed(self, events: List[Event]) -> List[Event]:
+        now = self._clock()
+        out: List[Event] = []
+        # Emit releases whose grace window expired without a matching press.
+        for k in list(self._pending):
+            if now - self._pending[k] > self._grace:
+                out.append(KeyEvent(k, pressed=False))
+                del self._pending[k]
+        for ev in events:
+            if not isinstance(ev, KeyEvent):
+                out.append(ev)
+                continue
+            k = ev.key
+            if not ev.pressed:
+                if now - self._press_at.get(k, now) < self._min_hold:
+                    # A tap, not a hold: release now, never collapse it.
+                    out.append(KeyEvent(k, pressed=False))
+                    self._press_at.pop(k, None)
+                    continue
+                # Hold the release; a same-key press may still cancel it. A
+                # second release of a key already pending flushes the first.
+                if k in self._pending:
+                    out.append(KeyEvent(k, pressed=False))
+                self._pending[k] = now
+                continue
+            t = self._pending.pop(k, None)
+            if t is not None and now - t <= self._grace:
+                # IME auto-repeat: the original hold is still down, so keep
+                # its press timestamp rather than starting a new one.
+                out.append(KeyEvent(k, pressed=True, repeat=True))
+            else:
+                if t is not None:
+                    out.append(KeyEvent(k, pressed=False))
+                out.append(ev)
+                self._press_at[k] = now
+        return out
+
+
 def _parse_flags_reply(buf: bytes) -> Optional[int]:
     """First kitty flags-reply (``CSI ? flags u``) in *buf*, else None."""
     m = re.search(rb"\x1b\[\?([\d;]+)u", buf)
@@ -248,7 +322,7 @@ class PosixBackend:
     name = "posix"
     release_events = False  # set True when the kitty protocol is negotiated
 
-    def __init__(self, no_kitty=False):
+    def __init__(self, no_kitty=False, fix_ime_repeat=False):
         import termios
         import tty
         self._termios = termios
@@ -260,6 +334,10 @@ class PosixBackend:
         self._old_handler = None
         self._no_kitty = no_kitty  # --no-kitty: test the legacy-key paths
         self._kitty = False
+        # --fix-ime-repeat: opt-in collapse of IME release+press auto-repeat
+        # pairs (fcitx5 on Wayland). Off by default so the grace-window key-up
+        # latency it adds only affects users who actually hit that bug.
+        self._collapser = _RepeatCollapser() if fix_ime_repeat else None
         self._diag_log = None
         path = os.environ.get("TMB_LOG_INPUT")
         if path:
@@ -490,4 +568,6 @@ class PosixBackend:
             self._resized = False
             w, h = self.size()
             events.append(ResizeEvent(w, h))
+        if self._collapser is not None:
+            events = self._collapser.feed(events)
         return events

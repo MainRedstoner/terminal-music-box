@@ -108,6 +108,11 @@ def main(argv=None) -> int:
     p.add_argument("--demo", action="store_true", help="run a headless scripted demo")
     p.add_argument("--no-kitty", action="store_true",
                    help="skip kitty keyboard protocol negotiation (testing)")
+    p.add_argument("--fix-ime-repeat", action="store_true",
+                   help="collapse IME auto-repeat that arrives as release+press "
+                        "pairs (fcitx5 on Wayland/niri/sway), so holding a key "
+                        "does not retrigger notes. Enable if a held key "
+                        "machine-guns; adds <=50ms to genuine key-up latency.")
     p.add_argument("--latency-ms", type=int, default=0, metavar="MS",
                    help="simulate MS of audio output delay, to test the "
                         "latency calibration as on a very slow machine")
@@ -122,7 +127,7 @@ def main(argv=None) -> int:
         cfg.mode = args.mode
     prefer = None if args.audio == "auto" else args.audio
     from .terminal import Terminal
-    term = Terminal(no_kitty=args.no_kitty)
+    term = Terminal(no_kitty=args.no_kitty, fix_ime_repeat=args.fix_ime_repeat)
     app = make_app(term, prefer, args.wav, cfg, latency_ms=args.latency_ms)
     if not sys.stdout.isatty():
         sys.stderr.write("tmb needs an interactive terminal (try --demo for headless).\n")

@@ -169,8 +169,12 @@ class FreePlayScreen(Screen):
                 return
             self.key_down[key] = True
             return
-        if self.key_down.get(key, False):
+        if self.app.release_events() and self.key_down.get(key, False):
             return
+        # Legacy terminals report no key-up, so a held key's auto-repeat and a
+        # genuine fast re-tap are indistinguishable plain presses. Rather than
+        # swallow rapid tapping, legacy plays every press; holding a key there
+        # re-triggers at the repeat rate (the accepted legacy trade-off).
         self.key_down[key] = True
         midi = KEY_MIDI[key]
         tid = self.config.timbre

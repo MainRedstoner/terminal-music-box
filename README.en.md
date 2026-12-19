@@ -50,6 +50,7 @@ python main.py --audio alsa        # force a backend: alsa|pulse|winmm|null|wav
 python main.py --wav out.wav       # render audio to a file instead of a device
 python main.py --demo              # headless scripted demo (no terminal needed)
 python main.py --no-kitty          # testing: skip the kitty keyboard protocol
+python main.py --fix-ime-repeat    # fix held-key machine-gun under fcitx5 (below)
 ```
 
 Settings (UI mode, timbre, rhythm keys, latency offset, prenatal song,
@@ -88,6 +89,15 @@ Z X C V B N M   — low   (C3..B3)
   The choice is saved. WSL (ConPTY) stops delivering key releases on the
   alternate screen, so the app automatically skips it there to keep key-up
   events flowing.
+- **Fast taps vs. holds**: legacy terminals without the Kitty protocol report
+  no key-up, so a fast same-key re-tap and auto-repeat are indistinguishable;
+  there every press sounds, which keeps rapid tapping playable at any rate but
+  means holding a key re-triggers at the repeat rate. On Kitty-protocol (or
+  Windows) terminals a hold sounds once. With the fcitx5 input method
+  (Wayland/niri/sway), auto-repeat arrives as release+press pairs and makes a
+  held key machine-gun even under Kitty; launch with `--fix-ime-repeat` to
+  collapse those pairs back into a single hold (genuine key-up gains <=50ms of
+  latency; fast taps are unaffected).
 - **Volume / length / ringing hold**: the strip below the keyboard — `↑/↓`
   cycles through volume, note length and the ringing-hold switch, `←/→` steps
   the current timbre's value (volume 0–2.0, length 0.25–4×; ringing timbres
