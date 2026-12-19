@@ -240,22 +240,34 @@ class _Parser:
 # key machine-guns at the repeat rate. Collapse a release that is followed by a
 # press of the same key within a short grace window back into a single repeat.
 REPEAT_PAIR_GRACE = 0.05
+# Auto-repeat only begins after the terminal's repeat delay (typically 600 ms,
+# rarely below 250 ms), so a key released sooner than this was tapped, not held:
+# emit that release immediately, with no grace window. Otherwise rapid same-key
+# tapping — whose release->next-press gap can fall inside the grace window —
+# would be mistaken for auto-repeat and swallowed. Kept well below any realistic
+# repeat delay so the collapse still engages for genuine auto-repeat.
+MIN_REPEAT_HOLD = 0.15
 
 
 class _RepeatCollapser:
     """Turn IME release+press auto-repeat pairs back into repeat events.
 
-    A key release is held for `grace` seconds before being emitted, so a press
-    of the same key arriving right after it (the IME's auto-repeat) cancels the
-    release and is reported as a repeat instead — the key never really went up.
-    A release with no matching press is emitted once the window expires, which
-    adds at most `grace` of latency to a genuine key-up.
+    A release of a key that has been held at least `min_hold` seconds is held
+    for a further `grace` seconds before being emitted, so a press of the same
+    key arriving right after it (the IME's auto-repeat) cancels the release and
+    is reported as a repeat instead — the key never really went up. A release
+    with no matching press is emitted once the window expires (<= `grace` of
+    added key-up latency). A key released before `min_hold` is a tap: its
+    release is emitted at once, so fast tapping is never collapsed.
     """
 
-    def __init__(self, clock=time.monotonic, grace: float = REPEAT_PAIR_GRACE):
+    def __init__(self, clock=time.monotonic, grace: float = REPEAT_PAIR_GRACE,
+                 min_hold: float = MIN_REPEAT_HOLD):
         self._clock = clock
         self._grace = grace
+        self._min_hold = min_hold
         self._pending: Dict[str, float] = {}
+        self._press_at: Dict[str, float] = {}
 
     def feed(self, events: List[Event]) -> List[Event]:
         now = self._clock()
@@ -271,6 +283,11 @@ class _RepeatCollapser:
                 continue
             k = ev.key
             if not ev.pressed:
+                if now - self._press_at.get(k, now) < self._min_hold:
+                    # A tap, not a hold: release now, never collapse it.
+                    out.append(KeyEvent(k, pressed=False))
+                    self._press_at.pop(k, None)
+                    continue
                 # Hold the release; a same-key press may still cancel it. A
                 # second release of a key already pending flushes the first.
                 if k in self._pending:
@@ -279,11 +296,14 @@ class _RepeatCollapser:
                 continue
             t = self._pending.pop(k, None)
             if t is not None and now - t <= self._grace:
+                # IME auto-repeat: the original hold is still down, so keep
+                # its press timestamp rather than starting a new one.
                 out.append(KeyEvent(k, pressed=True, repeat=True))
             else:
                 if t is not None:
                     out.append(KeyEvent(k, pressed=False))
                 out.append(ev)
+                self._press_at[k] = now
         return out
 
 
