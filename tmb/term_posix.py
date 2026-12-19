@@ -14,7 +14,7 @@ import select
 import signal
 import sys
 import time
-from typing import List, Optional
+from typing import Dict, List, Optional
 
 from .events import (KeyEvent, MouseEvent, ResizeEvent, Event,
                      UP, DOWN, LEFT, RIGHT, HOME, END, PGUP, PGDN, DELETE,
@@ -233,6 +233,60 @@ class _Parser:
         return MouseEvent(x, y, btn, "press" if press else "release")
 
 
+# Some IME / compositor combinations — notably fcitx5 on Wayland (niri, sway) —
+# deliver keyboard auto-repeat as a key-release immediately followed by a
+# key-press of the same key, instead of a repeat event. Left alone, every such
+# pair reads as a real key-up + key-down and re-triggers the note, so a held
+# key machine-guns at the repeat rate. Collapse a release that is followed by a
+# press of the same key within a short grace window back into a single repeat.
+REPEAT_PAIR_GRACE = 0.05
+
+
+class _RepeatCollapser:
+    """Turn IME release+press auto-repeat pairs back into repeat events.
+
+    A key release is held for `grace` seconds before being emitted, so a press
+    of the same key arriving right after it (the IME's auto-repeat) cancels the
+    release and is reported as a repeat instead — the key never really went up.
+    A release with no matching press is emitted once the window expires, which
+    adds at most `grace` of latency to a genuine key-up.
+    """
+
+    def __init__(self, clock=time.monotonic, grace: float = REPEAT_PAIR_GRACE):
+        self._clock = clock
+        self._grace = grace
+        self._pending: Dict[str, float] = {}
+
+    def feed(self, events: List[Event]) -> List[Event]:
+        now = self._clock()
+        out: List[Event] = []
+        # Emit releases whose grace window expired without a matching press.
+        for k in list(self._pending):
+            if now - self._pending[k] > self._grace:
+                out.append(KeyEvent(k, pressed=False))
+                del self._pending[k]
+        for ev in events:
+            if not isinstance(ev, KeyEvent):
+                out.append(ev)
+                continue
+            k = ev.key
+            if not ev.pressed:
+                # Hold the release; a same-key press may still cancel it. A
+                # second release of a key already pending flushes the first.
+                if k in self._pending:
+                    out.append(KeyEvent(k, pressed=False))
+                self._pending[k] = now
+                continue
+            t = self._pending.pop(k, None)
+            if t is not None and now - t <= self._grace:
+                out.append(KeyEvent(k, pressed=True, repeat=True))
+            else:
+                if t is not None:
+                    out.append(KeyEvent(k, pressed=False))
+                out.append(ev)
+        return out
+
+
 def _parse_flags_reply(buf: bytes) -> Optional[int]:
     """First kitty flags-reply (``CSI ? flags u``) in *buf*, else None."""
     m = re.search(rb"\x1b\[\?([\d;]+)u", buf)
@@ -260,6 +314,7 @@ class PosixBackend:
         self._old_handler = None
         self._no_kitty = no_kitty  # --no-kitty: test the legacy-key paths
         self._kitty = False
+        self._collapser = _RepeatCollapser()
         self._diag_log = None
         path = os.environ.get("TMB_LOG_INPUT")
         if path:
@@ -490,4 +545,4 @@ class PosixBackend:
             self._resized = False
             w, h = self.size()
             events.append(ResizeEvent(w, h))
-        return events
+        return self._collapser.feed(events)

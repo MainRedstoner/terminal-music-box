@@ -6,7 +6,8 @@ import unittest
 from unittest import mock
 
 from tmb.events import KeyEvent, MouseEvent
-from tmb.term_posix import _Parser, _parse_flags_reply, under_wsl
+from tmb.term_posix import (_Parser, _RepeatCollapser, _parse_flags_reply,
+                            REPEAT_PAIR_GRACE, under_wsl)
 
 
 def keys(events):
@@ -271,6 +272,74 @@ class ParserUtf8(unittest.TestCase):
     def test_invalid_bytes_do_not_crash(self):
         ev = self.p.feed(b"\xff\xfe")
         self.assertIsInstance(ev, list)
+
+
+class RepeatCollapser(unittest.TestCase):
+    """IME auto-repeat arrives as release+press pairs; collapse them to repeats."""
+
+    def setUp(self):
+        self.now = 100.0
+        self.c = _RepeatCollapser(clock=lambda: self.now)
+
+    def feed(self, *events):
+        return self.c.feed(list(events))
+
+    def test_press_passes_through(self):
+        self.assertEqual(self.feed(KeyEvent("a")), [KeyEvent("a")])
+
+    def test_genuine_repeat_passes_through(self):
+        self.assertEqual(self.feed(KeyEvent("a", repeat=True)),
+                         [KeyEvent("a", repeat=True)])
+
+    def test_release_then_press_same_batch_is_a_repeat(self):
+        self.assertEqual(
+            self.feed(KeyEvent("a", pressed=False), KeyEvent("a")),
+            [KeyEvent("a", repeat=True)])
+
+    def test_release_alone_is_emitted_after_the_grace(self):
+        self.assertEqual(self.feed(KeyEvent("a", pressed=False)), [])
+        self.now += REPEAT_PAIR_GRACE + 0.001
+        self.assertEqual(self.feed(), [KeyEvent("a", pressed=False)])
+
+    def test_release_then_press_within_grace_across_feeds_is_a_repeat(self):
+        self.assertEqual(self.feed(KeyEvent("a", pressed=False)), [])
+        self.now += REPEAT_PAIR_GRACE * 0.5
+        self.assertEqual(self.feed(KeyEvent("a")), [KeyEvent("a", repeat=True)])
+
+    def test_release_then_press_after_grace_is_a_real_repress(self):
+        self.assertEqual(self.feed(KeyEvent("a", pressed=False)), [])
+        self.now += REPEAT_PAIR_GRACE + 0.001
+        self.assertEqual(self.feed(KeyEvent("a")),
+                         [KeyEvent("a", pressed=False), KeyEvent("a")])
+
+    def test_held_key_stream_is_one_press_plus_repeats(self):
+        # fcitx5: initial press, then a release+press pair per repeat tick.
+        out = self.feed(KeyEvent("a"))
+        for _ in range(10):
+            self.now += 0.04
+            out += self.feed(KeyEvent("a", pressed=False), KeyEvent("a"))
+        self.assertEqual(out, [KeyEvent("a")] + [KeyEvent("a", repeat=True)] * 10)
+        # The real key-up at the end is a lone release.
+        self.now += 0.04
+        self.assertEqual(self.feed(KeyEvent("a", pressed=False)), [])
+        self.now += REPEAT_PAIR_GRACE + 0.001
+        self.assertEqual(self.feed(), [KeyEvent("a", pressed=False)])
+
+    def test_different_keys_do_not_collapse(self):
+        self.assertEqual(
+            self.feed(KeyEvent("a", pressed=False), KeyEvent("s")),
+            [KeyEvent("s")])
+        self.now += REPEAT_PAIR_GRACE + 0.001
+        self.assertEqual(self.feed(), [KeyEvent("a", pressed=False)])
+
+    def test_non_key_events_pass_through(self):
+        m = MouseEvent(1, 2, 0, "press")
+        self.assertEqual(self.feed(m), [m])
+
+    def test_double_release_flushes_the_first(self):
+        self.assertEqual(
+            self.feed(KeyEvent("a", pressed=False), KeyEvent("a", pressed=False)),
+            [KeyEvent("a", pressed=False)])
 
 
 if __name__ == "__main__":
